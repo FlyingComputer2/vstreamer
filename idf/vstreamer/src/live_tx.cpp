@@ -58,8 +58,12 @@ struct place_kv
  * (rover 14-20 fps, vs_isp_tx 95% of core 0). Check with `get sys stack` (sys-applet-esp32p4). */
 constexpr vstreamer::thread_opts k_live_tx_thread {"vs_isp_tx", 16 * 1024, 0, 13, true};
 constexpr vstreamer::thread_opts k_live_mplane_thread {"vs_mplane", 6 * 1024, 1, 5};
-// esp32_h264_isp_ng_src dequeues camera buffers and encodes them on the same worker.
-constexpr place_kv k_live_src_place[] = {{"encode_cpu", "1"}, {"encode_prio", "13"}};
+// esp32_h264_isp_ng_src dequeues camera buffers and encodes them on the same worker. The
+// encode is synchronous and takes about one sensor frame period, so any delay in waking the
+// worker after the hardware finishes costs frames. It uses little CPU (~5%), so it runs above
+// the host's data-plane threads (the rover's rover_dp is 14): at 13 rover_dp delayed it and
+// the rover sent 25 fps at FEC 6/12. Core 0: core 1 carries the rover's data plane.
+constexpr place_kv k_live_src_place[] = {{"encode_cpu", "0"}, {"encode_prio", "15"}};
 constexpr place_kv k_live_snd_place[] = {{"send_cpu", "1"}, {"send_prio", "14"}};
 
 template <size_t N>
