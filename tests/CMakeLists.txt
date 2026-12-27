@@ -5,6 +5,7 @@ set(VSTREAMER_TEST_SOURCES
     component_contract_test.cpp
     link_emulator_test.cpp
     cpu_map_test.cpp
+    h264_frame_rc_test.cpp
     h264_level_test.cpp
     key_util_test.cpp
     time_util_test.cpp

@@ -42,14 +42,6 @@ constexpr size_t   k_out_q_max = 8;
 constexpr uint32_t k_max_bitstream_bytes = 1024U * 1024U;
 /* AUs downstream (pay, sender) hold slots; a slot short means an encode waits. */
 constexpr size_t   k_out_slot_count = 6;
-/* Buffered bits are repaid over this long; the buffer is clamped to [-0.5, +1] s of bitrate. */
-constexpr double k_rc_repay_s = 0.5;
-/* A P frame's size also depends on its reference's QP, so a full per-frame correction rings at
- * a 4-frame period; filter the size and move a quarter of the way, one QP per frame at most.
- * IDR sizes use the same filter, sampled once per GOP. */
-constexpr double k_rc_ema = 0.25;
-constexpr double k_rc_gain = 0.25;
-constexpr int    k_rc_max_step = 1;
 
 /* hw_dirty_ bits. */
 constexpr unsigned k_hw_bitrate = 1U << 0;
@@ -191,10 +183,7 @@ int h264_encoder_esp32p4::codec_open_locked()
             esp_h264_enc_del(enc);
             return -EIO;
         }
-        rc_qp_ = std::clamp((qp_min + qp_max) / 2, qp_min, qp_max);
-        rc_buf_bits_ = 0;
-        rc_p_bits_ = 0;
-        rc_idr_q0_bits_ = 0;
+        rc_.reset(qp_min, qp_max);
     }
 
     /* PSRAM: internal RAM is kept for DMA, stacks and the network stack. */
@@ -225,6 +214,7 @@ int h264_encoder_esp32p4::codec_open_locked()
     live_h_ = height;
     reopen_req = false;
     pending_idr = false;
+    gop_pos_ = 0;
     hw_dirty_ = 0; /* the new codec was created with the current settings */
     return 0;
 }
@@ -380,46 +370,16 @@ int h264_encoder_esp32p4::input_caps_locked(const component_pdu &in)
     return 0;
 }
 
-/*
- * Frame-level rate control. The virtual buffer holds coded bits minus the budget; the next frame
- * aims at the budget less 1/(fps * repay) of the buffer. IDR and P sizes are filtered apart, and
- * the prediction is the mean frame of a GOP, (idr + (gop - 1) * p) / gop, so IDR bits count at
- * every GOP length: at GOP 1 it is the IDR size alone, at long GOPs nearly the P size. An IDR
- * comes once per GOP, maybe many QP steps ago, so its size is kept scaled to QP 0 (6 QP per
- * halving) and predicted at the current QP. The QP moves a fraction of the step the predicted
- * size needs, at most k_rc_max_step per frame, once both sizes the GOP needs are known.
- * qp_used and gop_used are what the frame was encoded with, not later live changes.
- */
-void h264_encoder_esp32p4::rc_update_locked(double bits, bool idr, int qp_used, int gop_used)
+h264_frame_rc::settings h264_encoder_esp32p4::rc_settings_locked() const
 {
-    const double budget = static_cast<double>(bitrate) / fps;
-    const double second = static_cast<double>(bitrate);
-    rc_buf_bits_ = std::clamp(rc_buf_bits_ + bits - budget, -0.5 * second, second);
-    if (bits <= 0)
-    {
-        return;
-    }
-    if (idr)
-    {
-        const double q0 = bits * std::exp2(qp_used / 6.0);
-        rc_idr_q0_bits_ =
-            rc_idr_q0_bits_ > 0 ? rc_idr_q0_bits_ + k_rc_ema * (q0 - rc_idr_q0_bits_) : q0;
-    }
-    else
-    {
-        rc_p_bits_ = rc_p_bits_ > 0 ? rc_p_bits_ + k_rc_ema * (bits - rc_p_bits_) : bits;
-    }
-    const int g = std::max(gop_used, 1);
-    if (rc_idr_q0_bits_ <= 0 || (g > 1 && rc_p_bits_ <= 0))
-    {
-        return;
-    }
-    const double idr_bits = rc_idr_q0_bits_ * std::exp2(-rc_qp_ / 6.0);
-    const double mean = (idr_bits + (g - 1) * rc_p_bits_) / g;
-    const double target = std::max(budget - rc_buf_bits_ / (fps * k_rc_repay_s), 0.25 * budget);
-    const double step = k_rc_gain * 6.0 * std::log2(mean / target);
-    const int    d = std::clamp(static_cast<int>(std::lround(step)), -k_rc_max_step, k_rc_max_step);
-    rc_qp_ = std::clamp(rc_qp_ + d, qp_min, qp_max);
+    h264_frame_rc::settings s;
+    s.bitrate = bitrate;
+    s.fps = fps;
+    s.gop = gop;
+    s.qp_min = qp_min;
+    s.qp_max = qp_max;
+    s.idr_max = idr_max;
+    return s;
 }
 
 /* Called with hw_mu_ and lock (on mu) held; drops mu for the esp_h264 calls. */
@@ -473,7 +433,11 @@ int h264_encoder_esp32p4::encode_locked(const component_pdu &in,
     const int      gop_now = gop;
     const int      fps_now = fps;
     const bool     frame_rc_now = frame_rc;
-    const int      qp_used = rc_qp_;
+    /* As esp_h264 decides it: forced, a new GOP length, or the GOP is complete. */
+    const bool     idr_next = force_idr || 0 == gop_pos_ || gop_now != gop_coded_ ||
+                          gop_pos_ >= gop_coded_;
+    const h264_frame_rc::settings rc_now = rc_settings_locked();
+    const int      qp_used = rc_.frame_qp(idr_next, rc_now);
     const int      delta_qp = qp_used - qp_min;
     pending_idr = false;
     hw_dirty_ = 0;
@@ -540,15 +504,23 @@ int h264_encoder_esp32p4::encode_locked(const component_pdu &in,
     au.sdu_type = sdu_type_e::H264_AU;
     au.port = 0;
     const bool idr = out_frame.frame_type == ESP_H264_FRAME_TYPE_IDR;
-    if (!idr)
+    if (idr)
+    {
+        gop_pos_ = 0;
+        gop_coded_ = gop_now;
+        last_idr_qp_ = qp_used;
+        last_idr_bytes_ = out_frame.length;
+    }
+    else
     {
         sum_p_encode_us_ += dt;
         ++p_frames_;
     }
+    ++gop_pos_;
     if (frame_rc_now)
     {
         rc_qp_sum_ += static_cast<uint64_t>(qp_used);
-        rc_update_locked(8.0 * out_frame.length, idr, qp_used, gop_now);
+        rc_.update(8.0 * out_frame.length, idr, qp_used, rc_now);
     }
     pool->slots[out_index].handed_out = out_frame.length;
     au.flags = idr ? static_cast<uint8_t>(pdu_flag_e::KEY) : 0;
@@ -687,6 +659,15 @@ int h264_encoder_esp32p4::configure(std::string_view key, std::string_view value
         }
         return 0;
     }
+    if (key == "idr_max")
+    {
+        if (parse_int(value, 0, 255, &n) < 0)
+        {
+            return -EINVAL;
+        }
+        idr_max = static_cast<int>(n);
+        return 0;
+    }
     if (key == keys::idr.name)
     {
         return set_config_idr();
@@ -817,6 +798,10 @@ int h264_encoder_esp32p4::query(std::string_view key, std::string *value) const
     {
         return set_int(value, qp_max);
     }
+    if (key == "idr_max")
+    {
+        return set_int(value, idr_max);
+    }
     if (key == "enc_frames")
     {
         return set_int(value, static_cast<int64_t>(frames_));
@@ -835,7 +820,7 @@ int h264_encoder_esp32p4::query(std::string_view key, std::string *value) const
     }
     if (key == "stats")
     {
-        char buf[160];
+        char buf[224];
         const double avg_ms =
             frames_ > 0 ? static_cast<double>(sum_encode_us_) / static_cast<double>(frames_) / 1000.0
                         : 0.0;
@@ -844,10 +829,12 @@ int h264_encoder_esp32p4::query(std::string_view key, std::string *value) const
                           : 0.0;
         std::snprintf(buf, sizeof(buf),
                       "frames=%" PRIu64 " idr=%" PRIu64 " errors=%" PRIu64
-                      " encode_ms=%.1f avg=%.1f p_avg=%.1f max=%.1f qp=%d avg_qp=%.1f",
+                      " encode_ms=%.1f avg=%.1f p_avg=%.1f max=%.1f qp=%d avg_qp=%.1f"
+                      " idr_qp=%d idr_bytes=%" PRIu32,
                       frames_, idr_frames_, encode_errors_, last_encode_us_ / 1000.0, avg_ms, p_avg_ms,
-                      max_encode_us_ / 1000.0, frame_rc ? rc_qp_ : -1,
-                      frame_rc && frames_ > 0 ? static_cast<double>(rc_qp_sum_) / frames_ : 0.0);
+                      max_encode_us_ / 1000.0, frame_rc ? rc_.qp() : -1,
+                      frame_rc && frames_ > 0 ? static_cast<double>(rc_qp_sum_) / frames_ : 0.0,
+                      frame_rc ? last_idr_qp_ : -1, last_idr_bytes_);
         *value = buf;
         return 0;
     }

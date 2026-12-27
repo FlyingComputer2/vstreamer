@@ -19,6 +19,7 @@
 #include "core/component_coder.hpp"
 #include "core/component_pdu.hpp"
 #include "core/sdu_caps.hpp"
+#include "components/h264_frame_rc.hpp"
 
 namespace vstreamer
 {
@@ -83,10 +84,15 @@ private:
     /* true: our frame-level rate control (esp_h264 at a fixed QP, the frame QP set through the
      * non-ROI delta). false: esp_h264's own rate control, which limit-cycles at ~1 s. */
     bool     frame_rc = true;
-    int      rc_qp_ = 0;          /* QP for the next frame */
-    double   rc_buf_bits_ = 0;    /* coded bits minus budget, clamped */
-    double   rc_p_bits_ = 0;      /* filtered P-frame size */
-    double   rc_idr_q0_bits_ = 0; /* filtered IDR size, scaled to QP 0 */
+    /* Largest IDR, in mean frames (bitrate / fps); 0 = no limit. Frame RC only. */
+    int      idr_max = 3;
+    h264_frame_rc rc_;
+    /* Frames since the last IDR, itself included; 0 = the next frame is an IDR. With the GOP of
+     * that IDR it tells the next one, whose QP is chosen before esp_h264 reports its type. */
+    int      gop_pos_ = 0;
+    int      gop_coded_ = 0;
+    int      last_idr_qp_ = 0;
+    uint32_t last_idr_bytes_ = 0;
     uint64_t rc_qp_sum_ = 0;      /* for the stats average */
 
     /* esp_h264 handles; typed in the .cpp. */
@@ -124,7 +130,7 @@ private:
     };
     std::shared_ptr<slot_pool> pool_;
 
-    void rc_update_locked(double bits, bool idr, int qp_used, int gop_used);
+    [[nodiscard]] h264_frame_rc::settings rc_settings_locked() const;
     int  acquire_out_slot_locked(size_t *index);
 
     bool             have_input_caps_ = false;

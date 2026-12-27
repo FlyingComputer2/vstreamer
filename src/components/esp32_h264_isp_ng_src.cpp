@@ -48,7 +48,7 @@ bool camera_key(std::string_view key)
 bool encoder_key(std::string_view key)
 {
     return key == keys::bitrate.name || key == keys::gop.name || key == "qp_min" ||
-           key == "qp_max" || key == "rc" || key == keys::idr.name;
+           key == "qp_max" || key == "rc" || key == "idr_max" || key == keys::idr.name;
 }
 }  // namespace
 
@@ -337,7 +337,8 @@ int esp32_h264_isp_ng_src::configure(std::string_view key, std::string_view valu
     }
     // Reopening the encoder with live AUs can exhaust PSRAM. Only settings that
     // esp_h264 updates in place are accepted while streaming.
-    if (opened_ && key != keys::bitrate.name && key != keys::gop.name && key != keys::idr.name)
+    if (opened_ && key != keys::bitrate.name && key != keys::gop.name && key != keys::idr.name &&
+        key != "idr_max")
     {
         return -EBUSY;
     }

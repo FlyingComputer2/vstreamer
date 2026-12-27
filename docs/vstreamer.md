@@ -231,10 +231,18 @@ thread. Raw caps must match `size`. Constrained Baseline; IDR AUs carry `KEY`.
 | `fps` | C Q | 1..120, default 30, live |
 | `gop` | C Q | 1..255, default 30, live |
 | `bitrate` | C Q | 10..100 000, default 4 000, live |
-| `qp_min`, `qp_max` | C Q | 0..51, defaults 20 / 40; reopens the encoder |
+| `qp_min`, `qp_max` | C Q | 0..51, defaults 20 / 51; reopens the encoder |
+| `idr_max` | C Q | largest IDR in mean frames (`bitrate` / `fps`), 0..255, default 3, 0 = no limit, live; frame rate control only |
 | `idr` | C | IDR on the next frame |
 | `encode_ms` | Q | last / max encode time |
 | `stats`, `status`, `backend` | Q | informational |
+
+At one QP for every frame an IDR of a long GOP is ten or more mean frames, and a slow radio link
+needs longer to send that burst than its queue lets packets wait. `idr_max` raises the QP of the
+IDR alone to keep it in bounds; the P frames after it return to the common QP one step per frame,
+so the picture is softer right after each IDR. `idr_qp` and `idr_bytes` in `stats` are the last
+IDR's. The first IDR after open or a scene change can exceed the limit. In a short GOP (about 5 to
+15) of a detailed scene the stream can stay below `bitrate`.
 
 **`h264_decoder_mpp`** — Rockchip MPP H.264 → NV12. Lock order `mu` → `mpp_io_mu`.
 
@@ -777,8 +785,8 @@ actual allocation is driver-dependent), `light_freq` (0, 50, 60), `rotate` (0 or
 `sccb_scl`, `sccb_sda`, `sccb_freq`, `reset_pin`, and `pwdn_pin`. Sensor selection is
 still through sdkconfig, and SCCB setup applies on the first video initialization
 per boot. Encoder settings: `bitrate`, `gop`, `qp_min`, `qp_max`, `rc`
-(`frame` or `esp`), and `idr`. Worker placement uses `encode_cpu` / `encode_prio`;
-there is no separate capture worker. Only `bitrate`, `gop`, `idr`, `reset_stats`, `raw_out` and
+(`frame` or `esp`), `idr_max`, and `idr`. Worker placement uses `encode_cpu` / `encode_prio`;
+there is no separate capture worker. Only `bitrate`, `gop`, `idr_max`, `idr`, `reset_stats`, `raw_out` and
 the image controls below can change while open; other configuration requires closing the source.
 
 Output port 0 carries `CAPS_VIDEO_CODED` and the AUs. Port 1 carries the camera frames while

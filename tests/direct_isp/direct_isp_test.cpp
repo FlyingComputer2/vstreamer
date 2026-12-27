@@ -136,6 +136,14 @@ void check_output_during_encoder_control(const char *key, bool configure)
 // Only the device boundary is replaced: no ready queue or capture worker.
 namespace vstreamer::detail
 {
+struct esp32p4_csi_device::image_ctl
+{
+};
+esp32p4_csi_device::esp32p4_csi_device() = default;
+bool esp32p4_csi_device::live_key(std::string_view)
+{
+    return false; /* the fake camera has no image controls */
+}
 esp32p4_csi_device::~esp32p4_csi_device()
 {
     close();
@@ -272,6 +280,10 @@ int h264_encoder_esp32p4::configure(std::string_view key, std::string_view value
     hw.encoder_settings[std::string(key)] = value;
     return 0;
 }
+int h264_encoder_esp32p4::configure(uint64_t, uint64_t)
+{
+    return -ENOTSUP; /* only string keys are checked here */
+}
 int h264_encoder_esp32p4::query(std::string_view key, std::string *value) const
 {
     {
@@ -314,6 +326,7 @@ int main()
     check(source->configure("qp_min", "10") == -EBUSY, "live reopen rejected");
     check(source->configure("bitrate", "8000") == 0, "live bitrate accepted");
     check(source->configure("idr", "1") == 0, "live IDR accepted");
+    check(source->configure("idr_max", "4") == 0, "live IDR limit accepted");
     check(source->configure("unknown", "1") == -ENOTSUP, "unknown key rejected");
     hw.feed();
     eventually([] { return count(&fake_hardware::returns) == 1; }, "buffer returned after encode");
